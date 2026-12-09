@@ -69,6 +69,44 @@ def _safe_detach_payment_method(payment_method_id):
 		frappe.log_error("Detach Rejected Card", frappe.get_traceback())
 
 
+def _membership_coupon_discounts(coupon_code):
+	"""Stripe `discounts` for an SS-Membership Coupon (sns_fca), one entry per Stripe Coupon.
+
+	A coupon with a monthly discount also discounts the Last Month Fee. That fee is a
+	one-time item (add_invoice_items), so the repeating monthly coupon can't cover it; the
+	coupon carries its own last-month coupon (stripe_last_month_coupon_id) for it. Each
+	Stripe Coupon is limited to its own products, so it only discounts the fee it is for.
+	A coupon id used in two fields is added once."""
+	if not coupon_code:
+		return []
+	coupon = frappe.db.get_value(
+		"SS-Membership Coupon",
+		coupon_code,
+		[
+			"monthly_discount_type", "stripe_monthly_coupon_id", "stripe_last_month_coupon_id",
+			"admin_fee_treatment", "stripe_admin_fee_coupon_id",
+			"annual_fee_treatment", "stripe_annual_fee_coupon_id",
+		],
+		as_dict=True,
+	)
+	if not coupon:
+		return []
+
+	coupon_ids = []
+	if coupon.monthly_discount_type not in (None, "None"):
+		coupon_ids += [coupon.stripe_monthly_coupon_id, coupon.stripe_last_month_coupon_id]
+	if coupon.admin_fee_treatment not in (None, "None"):
+		coupon_ids.append(coupon.stripe_admin_fee_coupon_id)
+	if coupon.annual_fee_treatment not in (None, "None"):
+		coupon_ids.append(coupon.stripe_annual_fee_coupon_id)
+
+	discounts = []
+	for coupon_id in coupon_ids:
+		if coupon_id and {"coupon": coupon_id} not in discounts:
+			discounts.append({"coupon": coupon_id})
+	return discounts
+
+
 def create_subscription_on_stripe(stripe_settings):
 	items = []
 	item_one_time = []
@@ -77,48 +115,7 @@ def create_subscription_on_stripe(stripe_settings):
 	sales_invoice_doc = frappe.get_doc("Sales Invoice", payment_request_doc.reference_name)
 	subscription_data = frappe.get_doc("Subscription", sales_invoice_doc.subscription)
 
-	if subscription_data.custom_membership_coupon_code:
-		membership_coupon = frappe.db.get_value(
-			"SS-Membership Coupon",
-			subscription_data.custom_membership_coupon_code,
-			[
-				"monthly_discount_type", "stripe_monthly_coupon_id",
-				"admin_fee_treatment", "stripe_admin_fee_coupon_id",
-				"annual_fee_treatment", "stripe_annual_fee_coupon_id",
-			],
-			as_dict=True,
-		)
-		if membership_coupon:
-			if membership_coupon.monthly_discount_type not in (None, "None") and membership_coupon.stripe_monthly_coupon_id:
-				discount_items.append({"coupon": membership_coupon.stripe_monthly_coupon_id})
-			if membership_coupon.admin_fee_treatment not in (None, "None") and membership_coupon.stripe_admin_fee_coupon_id:
-				discount_items.append({"coupon": membership_coupon.stripe_admin_fee_coupon_id})
-			if membership_coupon.annual_fee_treatment not in (None, "None") and membership_coupon.stripe_annual_fee_coupon_id:
-				discount_items.append({"coupon": membership_coupon.stripe_annual_fee_coupon_id})
-
-	# sns_fca Member Referral Program - a new member's $25-off-Admin-Fee discount is
-	# computed and applied on the ERPNext Sales Invoice at signup, but that alone never
-	# reaches Stripe: Admin Fee is a one-time item (added via add_invoice_items below,
-	# never a recurring SubscriptionItem), and this function builds the real Stripe
-	# charge from each Subscription Plan's own live product_price_id, completely
-	# independent of whatever discount_amount the invoice shows. Without a matching
-	# real Stripe Coupon here, the card would be charged the full, undiscounted Admin
-	# Fee regardless of what ERPNext's books say. Mutually exclusive with the
-	# SS-Membership Coupon block above by construction, not by a check here - sns_fca's
-	# utils/referral_program.py::resolve_referral_discount() never creates a Pending
-	# SS Referral row at all when a real coupon was applied at the same signup.
-	#
-	# The Stripe Coupon id itself is read from this specific referral's own row
-	# (stripe_coupon_id, stamped by record_referral_attempt() at signup time) rather
-	# than hardcoded here - same lookup-from-a-field pattern as the SS-Membership
-	# Coupon block above, so this app never needs to know the id's actual value.
-	referral_stripe_coupon_id = frappe.db.get_value(
-		"SS Referral",
-		{"new_subscription": subscription_data.name, "status": "Pending"},
-		"stripe_coupon_id",
-	)
-	if referral_stripe_coupon_id:
-		discount_items.append({"coupon": referral_stripe_coupon_id})
+	discount_items.extend(_membership_coupon_discounts(subscription_data.custom_membership_coupon_code))
 
 	for payment_plan in stripe_settings.payment_plans:
 		price_id = frappe.db.get_value("Subscription Plan", payment_plan.plan, "product_price_id")
